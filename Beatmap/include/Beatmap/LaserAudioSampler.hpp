@@ -73,4 +73,23 @@ public:
         }
         return tail;
     }
+    // End (map ms) of the contiguous run of segments that has effect at <time> on the eligible lanes, honouring the
+    // tail/end-slam cuts; -1 when nothing is active. Used to stamp the authored end on the laser DSP.
+    double ActiveRunEnd(double time, unsigned eligibleLanes) const
+    {
+        double best=-1;
+        for(unsigned i=0;i<2;++i) {
+            if(!(eligibleLanes & (1u<<i))) continue;
+            const auto& lane=m_lanes[i];
+            auto it=std::upper_bound(lane.begin(),lane.end(),time,[](double t,const Segment&s){return t<s.start;});
+            if(it==lane.begin()) continue;
+            --it;
+            if(time>=it->tailStart) continue;
+            auto j=it;
+            double runEnd=j->tailStart;
+            while(j->tailStart>=j->end && (j+1)!=lane.end() && (j+1)->start<=j->end+1.0) { ++j; runEnd=j->tailStart; }
+            best=std::max(best,runEnd);
+        }
+        return best;
+    }
 };

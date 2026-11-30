@@ -1,5 +1,6 @@
 #include "stdafx.h"
 #include "AudioPlayback.hpp"
+#include <set>
 #include <Beatmap/BeatmapPlayback.hpp>
 #include <Beatmap/Beatmap.hpp>
 #include <Shared/ChartSource.hpp>
@@ -26,9 +27,10 @@ namespace {
     // only inside [startTime, endTime), so the authored end is stamped on the DSP the
     // moment it exists. ClearEffect only arrives on the next game tick, which is where
     // the extra frames of effect after the chart end were coming from.
-    void ApplyHoldEndTime(DSP* dsp, const HoldObjectState* hold) {
+    // hold windows are file time (map time + audioOffset), the domain DSP startTime/endTime are compared in.
+    void ApplyHoldEndTime(DSP* dsp, const HoldObjectState* hold, MapTime audioOffset = 0) {
         if (!dsp || !hold || hold->duration <= 0) return;
-        const MapTime end = hold->time + hold->duration;
+        const MapTime end = hold->time + hold->duration + audioOffset;
         // A capture or refresh time can predate the hold; the window still ends with it.
         if (end <= 0 || end <= MapTime(dsp->startTime)) return;
         const uint32 previous = dsp->endTime;
@@ -218,6 +220,15 @@ bool AudioPlayback::Init(class BeatmapPlayback &playback, Ref<ChartSource> chart
             int(!m_beatmap->GetAudioEffectChanges().empty()));
 	return true;
 }
+namespace {
+    // ksm-v2 runs the FX bus before the laser bus. USC orders the chain by effect type only, which puts every Retrigger (priority 0)
+    // in front of FX-bus Flangers/filters (priority 99). A laser-bus Retrigger is therefore moved behind them; nothing else moves.
+    void PlaceRetriggerAfterFX(DSP* dsp, EffectType type) {
+        static const bool legacy = []{ const char* v = std::getenv("USC_LEGACY_DSP_ORDER"); return v && v[0] && v[0] != '0'; }();
+        if (legacy || !dsp || type != EffectType::Retrigger || dsp->priority >= 1000) return;
+        dsp->priority += 1000;
+    }
+}
 void AudioPlayback::Tick(float deltaTime)
 {
     bool namedMixResync = false;
@@ -253,6 +264,8 @@ void AudioPlayback::Tick(float deltaTime)
     if (m_playback && m_beatmap && (!m_fxtrack || m_singleF)) {
         m_UpdateAutomation(m_playback->GetLastTime());
         m_ApplyNamedFilterEvents(m_playback->GetLastTime(), namedMixResync);
+        m_StartUntriggeredNamedRetriggers(m_playback->GetLastTime());
+        m_PrerollPeriodicRetriggers(m_playback->GetLastTime());
     }
 }
 // Named-filter mix/trigger/refresh events used to arrive through BeatmapPlayback::OnEventChanged, which
@@ -260,6 +273,37 @@ void AudioPlayback::Tick(float deltaTime)
 // about 150 ms late). Automation (m_UpdateAutomation) runs on the playback clock, so the
 // two drifted apart: waveLength changed on time while the mix followed ~150 ms later.
 // Apply the mix events here, on the same clock and at their authored time.
+void AudioPlayback::m_StartUntriggeredNamedRetriggers(MapTime now)
+{
+    static const bool disabled = []{ const char* v = std::getenv("USC_NO_RETRIGGER_PRESTART"); return v && v[0] && v[0] != '0'; }();
+    if (disabled || !m_beatmap || !m_playback || !m_music || (m_fxtrack && !m_singleF)) return;
+    if (!m_untriggeredRetriggersBuilt) {
+        m_untriggeredRetriggersBuilt = true;
+        std::set<uint16> mixed, triggered;
+        for (const auto& o : m_beatmap->GetObjectStates()) {
+            if (o->type != ObjectType::Event) continue;
+            const auto* e = reinterpret_cast<const EventObjectState*>(o.get());
+            if (e->key == EventKey::NamedLaserFilterMix) mixed.insert(uint16(e->data.uintVal >> 16));
+            else if (e->key == EventKey::NamedLaserFilterTrigger) triggered.insert(uint16(e->data.uintVal >> 16));
+            else if (e->key == EventKey::NamedLaserFilterRefresh && e->data.uintVal) triggered.insert(uint16(e->data.uintVal));
+        }
+        for (uint16 id : mixed) if (!triggered.count(id)) m_untriggeredRetriggerIds.push_back(id);
+    }
+    for (uint16 id : m_untriggeredRetriggerIds) {
+        const EffectType type = EffectType(id);
+        const auto state = m_namedLaserFilters.find(id);
+        if (state != m_namedLaserFilters.end() && state->second.dsp) continue;
+        if (m_filterCaptureTimes.count(type)) continue;
+        const auto inactive = m_ResolveInactiveEffect(type);
+        if (inactive.type != EffectType::Retrigger || inactive.persistentFXCapture) continue;
+        // Record from now (song start, or the seek target) like the always-in-chain effect; the mix events only raise the mix.
+        m_filterCaptureTimes[type] = std::max<MapTime>(0, now + m_playback->audioOffset);
+        SetNamedLaserFilterMix(type, state != m_namedLaserFilters.end() ? state->second.mix : 0.f, -1);
+        if (USC_AudioProbe())
+            Logf("[AUDIO-PROBE] NAMED_PRESTART id=%u now=%d capture=%d", Logger::Severity::Warning,
+                unsigned(id), int(now), int(m_filterCaptureTimes[type]));
+    }
+}
 void AudioPlayback::m_ApplyNamedFilterEvents(MapTime time, bool resync)
 {
     if (!m_beatmap) return;
@@ -368,7 +412,7 @@ void AudioPlayback::m_UpdateAutomation(MapTime time)
             m_ApplyButtonTrigger(lane);
             // Automation re-resolves the effect while the hold is still up; keep the
             // DSP's window tied to the hold it belongs to.
-            ApplyHoldEndTime(m_buttonDSPs[lane], hold);
+            ApplyHoldEndTime(m_buttonDSPs[lane], hold, m_playback ? m_playback->audioOffset : 0);
         }
         SetEffectEnabled(lane, enabled);
     }
@@ -412,7 +456,7 @@ void AudioPlayback::m_UpdateIndependentFXMix() {
                 effect.SetParams(dsp,*this,&params);
                 dsp->mix=m_effectMix[activeLane];
                 // This DSP is the persistent capture bus the active hold drives.
-                ApplyHoldEndTime(dsp, m_currentHoldEffects[activeLane]);
+                ApplyHoldEndTime(dsp, m_currentHoldEffects[activeLane], m_playback ? m_playback->audioOffset : 0);
             } else {
                 GameAudioEffect effect=m_ResolveInactiveEffect(EffectType(entry.first));
                 effect.UpdateDSP(dsp,m_playback->GetCurrentTimingPoint(),0.f,
@@ -528,9 +572,15 @@ void AudioPlayback::SetEffect(uint32 index, HoldObjectState *object, class Beatm
 	if (m_buttonEffects[index].type == EffectType::SwitchAudio)
 		return;
 
+	DSP* prerolled = nullptr;
+	{
+		auto pre = m_fxPreroll.find(object);
+		if (pre != m_fxPreroll.end()) { prerolled = pre->second.dsp; m_fxPreroll.erase(pre); }
+	}
+
 	Ref<AudioStream> audioTrack = m_GetDSPTrack();
 
-	dsp = m_buttonEffects[index].CreateDSP(m_playback->GetCurrentTimingPoint(),
+	dsp = prerolled ? prerolled : m_buttonEffects[index].CreateDSP(m_playback->GetCurrentTimingPoint(),
 										   0.0f,
 										   audioTrack->GetAudioSampleRate(),
 										   GetPlaybackSpeed());
@@ -552,16 +602,70 @@ void AudioPlayback::SetEffect(uint32 index, HoldObjectState *object, class Beatm
 	dsp->mix = m_effectMix[index];
     const auto* captureDefinition=m_beatmap->GetInactiveFilter(object->effectType);
     const bool reservedFXBus=captureDefinition && captureDefinition->persistentFXCapture;
-    dsp->startTime = !reservedFXBus && m_filterCaptureTimes.count(object->effectType)
-        ? m_filterCaptureTimes.at(object->effectType) : object->time;
-	dsp->lastTimingPoint = playback.GetCurrentTimingPoint().time;
+    if (!prerolled)
+        dsp->startTime = !reservedFXBus && m_filterCaptureTimes.count(object->effectType)
+        ? m_filterCaptureTimes.at(object->effectType) : object->time + playback.audioOffset;
+	dsp->lastTimingPoint = playback.GetCurrentTimingPoint().time +
+		(m_buttonEffects[index].type == EffectType::Retrigger ? playback.audioOffset : MapTime(0));
 	// The hold this DSP belongs to owns its end, including when startTime was pulled
 	// back to a filter capture time.
-	ApplyHoldEndTime(dsp, object);
+	ApplyHoldEndTime(dsp, object, playback.audioOffset);
 
 	// Add the DSP to the track
     m_ConfigureGateClock(dsp, m_buttonEffects[index]);
-	audioTrack->AddDSP(dsp);
+	if (!prerolled) audioTrack->AddDSP(dsp);
+}
+void AudioPlayback::m_PrerollPeriodicRetriggers(MapTime now)
+{
+    static const bool disabled = []{ const char* v = std::getenv("USC_NO_FX_PREROLL"); return v && v[0] && v[0] != '0'; }();
+    if (disabled || !m_beatmap || !m_playback || m_fxtrack) return;
+    if (now < m_fxPrerollTime) { // seek / restart: nothing recorded before the jump is valid
+        for (auto& e : m_fxPreroll) m_CleanupDSP(e.second.dsp);
+        m_fxPreroll.clear();
+        m_fxPrerollCursor = 0;
+    }
+    m_fxPrerollTime = now;
+    for (auto it = m_fxPreroll.begin(); it != m_fxPreroll.end();) {
+        if (it->second.time < now - 500) { m_CleanupDSP(it->second.dsp); it = m_fxPreroll.erase(it); }
+        else ++it;
+    }
+    const auto& objects = m_beatmap->GetObjectStates();
+    while (m_fxPrerollCursor < objects.size() && objects[m_fxPrerollCursor]->time <= now) ++m_fxPrerollCursor;
+    for (size_t i = m_fxPrerollCursor; i < objects.size() && objects[i]->time <= now + 4000; ++i) {
+        ObjectState* o = objects[i].get();
+        if (o->type != ObjectType::Hold) continue;
+        HoldObjectState* hold = reinterpret_cast<HoldObjectState*>(o);
+        if (hold->index < 4 || hold->index > 5 || m_fxPreroll.count(hold)) continue;
+        if (m_currentHoldEffects[hold->index - 4] == hold) continue; // already begun: FX_BEGIN runs ahead of the playback clock
+        // Only chart-defined (#define_fx) retriggers: built-in ones keep their hold-start capture.
+        if (uint16(hold->effectType) < uint16(EffectType::UserDefined0)) continue;
+        GameAudioEffect effect = m_ResolveEffect(hold->effectType, false);
+        if (effect.type != EffectType::Retrigger || effect.persistentFXCapture) continue;
+        const TimingPoint* tp = m_playback->GetTimingPointAt(hold->time);
+        if (!tp) continue;
+        const double period = double(effect.retrigger.reset.Sample(0.f).Absolute(tp->GetWholeNoteLength()));
+        if (period <= 0) continue;
+        const double boundary = double(tp->time) + std::floor(double(hold->time - tp->time) / period) * period;
+        if (boundary > double(now) || double(hold->time) - boundary < 30.0) continue;
+        Ref<AudioStream> track = m_GetDSPTrack();
+        DSP* dsp = effect.CreateDSP(m_playback->GetCurrentTimingPoint(), 0.0f, track->GetAudioSampleRate(), GetPlaybackSpeed());
+        if (!dsp) continue;
+        auto params = *hold;
+        if (m_fxOverrides.count(hold->effectType)) {
+            if (!(hold->effectParamMask & 1)) params.effectParams[0] = -1;
+            if (!(hold->effectParamMask & 2)) params.effectParams[1] = -1;
+            params.effectType = EffectType::UserDefined0;
+        }
+        effect.SetParams(dsp, *this, &params);
+        dsp->mix = 0.f; // records, inaudible until the hold adopts it
+        dsp->startTime = MapTime(boundary) + m_playback->audioOffset;
+        dsp->lastTimingPoint = tp->time + m_playback->audioOffset;
+        track->AddDSP(dsp);
+        m_fxPreroll[hold] = FXPreroll{ dsp, hold->time };
+        if (USC_AudioProbe())
+            Logf("[AUDIO-PROBE] FX_PREROLL now=%d hold=%d boundary=%d period=%d lane=%u", Logger::Severity::Warning,
+                int(now), int(hold->time), int(boundary), int(period), unsigned(hold->index - 4));
+    }
 }
 void AudioPlayback::SetEffectEnabled(uint32 index, bool enabled)
 {
@@ -659,12 +763,25 @@ void AudioPlayback::SetLaserFilterInput(float input, bool active, unsigned eligi
     m_namedTriggerLaserInput = input;
     m_ApplyNamedFilterTriggers();
     const char* probePath = "live";
-    if(m_laserEffect.type==EffectType::PeakingFilter && m_beatmap && m_playback &&
-       (m_beatmap->GetMapSettings().peakingFilterDelay>0 || m_beatmap->GetMapSettings().peakingFilterChartDriven) &&
-       (!m_fxtrack || m_singleF)) {
+    // KSM v2 decides laser effect activity and value from the chart (LaserValueForAudioEffectAt) plus the cursor-on-or-none flag
+    // for EVERY laser effect type; only the peaking filter additionally reads the chart pfilterdelay seconds behind. The live
+    // hold-object state (Scoring::IsLaserHeld) is not equivalent: during a slam's 1/32 note it keeps the pre-slam value, and it
+    // releases on judgement bookkeeping rather than at the chart's section end. USC_LIVE_LASER_FILTER=1 restores that path
+    // for non-peaking filters (A/B testing).
+    static const bool liveLaserFilter = []{ const char* v = std::getenv("USC_LIVE_LASER_FILTER"); return v && v[0] && v[0] != '0'; }();
+    const bool laserIsPeaking = m_laserEffect.type==EffectType::PeakingFilter;
+    const bool laserChartDriven = m_beatmap && m_playback && (!m_fxtrack || m_singleF) &&
+        (laserIsPeaking ? (m_beatmap->GetMapSettings().peakingFilterDelay>0 || m_beatmap->GetMapSettings().peakingFilterChartDriven)
+                        : !liveLaserFilter);
+    double laserChartEnd = -1; // map ms at which the chart's laser effect run ends (valid while chart-driven and active)
+    if(laserChartDriven) {
         probePath = "chart";
-        active=m_laserAudioSampler.Sample(double(m_playback->GetLastTime())-
-            m_beatmap->GetMapSettings().peakingFilterDelay,eligibleLanes,input);
+        const double laserSampleDelay = laserIsPeaking ? double(m_beatmap->GetMapSettings().peakingFilterDelay) : 0.0;
+        active=m_laserAudioSampler.Sample(double(m_playback->GetLastTime())-laserSampleDelay,eligibleLanes,input);
+        if(active) {
+            const double runEnd=m_laserAudioSampler.ActiveRunEnd(double(m_playback->GetLastTime())-laserSampleDelay,eligibleLanes);
+            if(runEnd>0) laserChartEnd=runEnd+laserSampleDelay;
+        }
     } else if(active && m_beatmap && m_playback && m_beatmap->GetMapSettings().legacyLaserTail &&
               m_laserAudioSampler.InLegacyTail(double(m_playback->GetLastTime()),eligibleLanes)) {
         active=false; // KSM v1: no laser effect on a section's short final segment (all laser effects, not only the peaking filter)
@@ -739,6 +856,7 @@ void AudioPlayback::SetLaserFilterInput(float input, bool active, unsigned eligi
             // (SetLaserFilterInput(0) cleans the DSP up), not at an authored hold end.
             m_laserDSP->lastTimingPoint = m_playback->GetCurrentTimingPoint().time;
             m_ConfigureGateClock(m_laserDSP, m_laserEffect);
+			PlaceRetriggerAfterFX(m_laserDSP, m_laserEffect.type);
 			audioTrack->AddDSP(m_laserDSP);
 		}
 
@@ -748,6 +866,14 @@ void AudioPlayback::SetLaserFilterInput(float input, bool active, unsigned eligi
         m_MirrorLaserDSP(m_laserDSP,m_laserEffect,input,true);
         m_ApplyNamedFilterTriggers();
 		m_laserInput = input;
+		// Authored end, in file time (laser startTime above is file time too, hence + audioOffset). Refreshed every tick so a
+		// section that continues keeps moving it. The audio thread then stops the effect on the end frame instead of
+		// whenever the game tick notices (output latency later).
+		static const bool noLaserEndStamp = []{ const char* v = std::getenv("USC_NO_LASER_END_STAMP"); return v && v[0] && v[0] != '0'; }();
+		if(!noLaserEndStamp && laserChartEnd>0 && m_laserDSP) {
+			const double fileEnd=laserChartEnd+double(m_playback->audioOffset);
+			if(fileEnd>0) m_laserDSP->endTime=uint32(fileEnd+0.5);
+		}
 	}
 	else
 	{
@@ -810,6 +936,7 @@ void AudioPlayback::SetNamedLaserFilterMix(EffectType type, float mix, MapTime a
 	state.dsp->lastTimingPoint = m_playback->GetCurrentTimingPoint().time;
 	state.dsp->mix = mix;
 	m_ConfigureGateClock(state.dsp, state.effect);
+	if (!state.effect.persistentFXCapture) PlaceRetriggerAfterFX(state.dsp, state.effect.type); // FX capture bus stays an FX-bus effect
 	track->AddDSP(state.dsp);
     m_MirrorLaserDSP(state.dsp,state.effect,1.f,false);
     m_ApplyNamedFilterTriggers();

@@ -119,6 +119,15 @@ private:
     size_t m_automationCursor = 0;
     size_t m_namedMixCursor = 0;
     void m_ApplyNamedFilterEvents(MapTime time, bool resync);
+    void m_StartUntriggeredNamedRetriggers(MapTime now);
+    std::vector<uint16> m_untriggeredRetriggerIds;
+    bool m_untriggeredRetriggersBuilt = false;
+    // Periodic retrigger FX: DSPs started at the period boundary before their hold (see apply_0008.py).
+    struct FXPreroll { class DSP* dsp = nullptr; MapTime time = 0; };
+    std::map<const void*, FXPreroll> m_fxPreroll;
+    MapTime m_fxPrerollTime = std::numeric_limits<MapTime>::min();
+    size_t m_fxPrerollCursor = 0;
+    void m_PrerollPeriodicRetriggers(MapTime now);
     MapTime m_automationTime = std::numeric_limits<MapTime>::min();
 	// Returns the track that should have effects applied to them
 	Ref<AudioStream> m_GetDSPTrack();
