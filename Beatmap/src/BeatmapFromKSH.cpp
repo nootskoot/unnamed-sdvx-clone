@@ -7,6 +7,44 @@
 #include <cstring>
 #include <cmath> // std::isfinite for malformed KSH tempo protection
 
+// 0013: mirror of ksmaudio's strict StrToValueSet(Type::kRate) grammar "[off>]onMin[-onMax]".
+// Returns false when ksmaudio would reject any part (it then yields an all-zero value set).
+static bool KsmRateTokenParses(const std::string &str)
+{
+	if (str.empty())
+		return false;
+	try
+	{
+		if (str.back() == '%')
+		{
+			size_t pos = 0;
+			const float v = std::stof(str, &pos);
+			return std::isfinite(v) && pos + 1 == str.length();
+		}
+		if (str.compare(0, 2, "1/") == 0)
+			return std::stoi(str.substr(2)) > 0;
+		return std::isfinite(std::stof(str));
+	}
+	catch (...)
+	{
+		return false;
+	}
+}
+static bool KsmRateValueSetParses(const std::string &str)
+{
+	const size_t pos1 = str.find('>');
+	const size_t pos2 = str.find('-', ((pos1 == std::string::npos) ? 0 : pos1 + 1) + 1);
+	const std::string offStr = (pos1 == std::string::npos) ? ((pos2 == std::string::npos) ? str : str.substr(0, pos2)) : str.substr(0, pos1);
+	const std::string onMinStr = (pos1 == std::string::npos) ? offStr : ((pos2 == std::string::npos) ? str.substr(pos1 + 1) : str.substr(pos1 + 1, pos2 - pos1 - 1));
+	const std::string onMaxStr = (pos2 == std::string::npos) ? onMinStr : str.substr(pos2 + 1);
+	return KsmRateTokenParses(offStr) && KsmRateTokenParses(onMinStr) && KsmRateTokenParses(onMaxStr);
+}
+static bool LenientFilterMix()
+{
+	static const bool lenient = [] { const char *v = std::getenv("USC_LENIENT_FILTER_MIX"); return v && v[0] && v[0] != '0'; }();
+	return lenient;
+}
+
 // Temporary object to keep track if a button is a hold button
 struct TempButtonState
 {
@@ -1109,7 +1147,14 @@ const static int tickResolution = 240;
 						else if (property == "mix")
 						{
 							// Input is a percentage, e.g. 90% or 0%.
-							float percentage = (float)atof(p.second.data());
+							// 0013: ksm-v2 (ksmaudio StrToValueSet) turns an unparsable mix into all-zero.
+							String mixText = p.second;
+							if (!KsmRateValueSetParses(mixText) && !LenientFilterMix())
+							{
+								Logf("[KSH]Malformed filter mix \"%s\" for %s, using zero mix like ksm-v2", Logger::Severity::Warning, p.second, name);
+								mixText = "0%";
+							}
+							float percentage = (float)atof(mixText.data());
 							percentage = Math::Clamp(percentage, 0.0f, 100.0f);
 							const uint32 permille = (uint32)(percentage * 10.0f + 0.5f);
 							evt->key = EventKey::NamedLaserFilterMix;
@@ -1121,7 +1166,7 @@ const static int tickResolution = 240;
 								definition.typeName = name;
 								definition.parameters["type"] = name;
 							}
-							definition.parameters["mix"] = p.second;
+							definition.parameters["mix"] = mixText;
 							const auto onEffect = ParseCustomEffect(definition, m_switchablePaths);
 							if (onEffect.type != EffectType::None && onEffect.type != EffectType::SwitchAudio)
 								m_audioEffectChanges.Add({mapTime, *type, true, onEffect});
